@@ -297,6 +297,16 @@ jobs:
           set -x
           OPT="$(pwd)/opt-tools"
           mkdir -p "$OPT/bin"
+          # v9: the NativeMetal host check (build-native-metal-plugin.py:check_env)
+          # only looks for llvm-objcopy on PATH (or Homebrew llvm dirs), and this
+          # repo has no Homebrew llvm, so v8 died with
+          # "[ERROR] Host environment check failed: llvm_objcopy: missing".
+          # Expose the self-built LLVM tools through $OPT/bin, which is on PATH.
+          LLVM_PREFIX="$(pwd)/llvm-install"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$LLVM_PREFIX/bin/$name" ] && ln -sf "$LLVM_PREFIX/bin/$name" "$OPT/bin/$name"
+          done
+          command -v llvm-objcopy || { echo "llvm-objcopy still missing after symlink"; exit 1; }
           curl -fL --retry 3 --retry-delay 3 -o /tmp/ninja.zip \
             https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip
           rm -rf /tmp/ninja-unz && mkdir -p /tmp/ninja-unz
@@ -334,21 +344,6 @@ jobs:
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
-          # build-native-metal-plugin.py looks for llvm-objcopy on PATH or under
-          # /usr/local/opt/llvm/bin, but our self-built LLVM lives in
-          # $(pwd)/llvm-install. Expose the object tools both ways.
-          OBJTOOLS="$(pwd)/llvm-objtools"
-          mkdir -p "$OBJTOOLS"
-          for name in llvm-objcopy llvm-objdump llvm-nm llvm-strip llvm-ar llvm-ranlib llvm-readobj; do
-            if [ -x "$LLVM_PREFIX/bin/$name" ]; then
-              ln -sf "$LLVM_PREFIX/bin/$name" "$OBJTOOLS/$name"
-              sudo mkdir -p /usr/local/opt/llvm/bin
-              sudo ln -sf "$LLVM_PREFIX/bin/$name" "/usr/local/opt/llvm/bin/$name"
-            fi
-          done
-          echo "$OBJTOOLS" >> "$GITHUB_PATH"
-          export PATH="$OBJTOOLS:$PATH"
-          command -v llvm-objcopy || { echo "llvm-objcopy still not on PATH"; exit 1; }
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
@@ -370,7 +365,7 @@ jobs:
           # Fail fast, naming the tool, before building.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw unifdef zstd; do
+                   mformat mcopy ipsw unifdef zstd llvm-objcopy; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
