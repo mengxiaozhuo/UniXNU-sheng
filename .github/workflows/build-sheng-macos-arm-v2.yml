@@ -1,0 +1,344 @@
+name: package-arm-v2
+# arm64 抽奖线（重新开启）。与 v11（Intel 线）并行，互不影响。
+# 目的：arm64 runner 上 Homebrew 有原生 bottle，且 Xcode 26 + clang 原生可用，
+# 全流程通常 40~70 分钟，比 Intel 线（源码编译 LLVM/Z3）快一个数量级。
+# 之前 6 次尝试失败都是"排队后被取消"（arm64 池被 Free 账号优先级挤掉），
+# 不是配置问题；这里保留同样的失败可诊断手段（::error:: 注解 + package log artifact）。
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build-sheng-macos-arm-v2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-arm-v2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package-arm:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: resolve refs and build paths
+        id: refs
+        run: |
+          eval "$(python3 - device/configs/companion-pins.toml <<'PY'
+          import re, shlex, sys
+          from pathlib import Path
+
+          text = Path(sys.argv[1]).read_text(encoding='utf-8')
+          pins = {}
+          try:
+              import tomllib
+              data = tomllib.loads(text)
+              for key in ('unixnu', 'nativemetal', 'uefi'):
+                  pins[key] = data['companion'][key]['commit']
+          except ModuleNotFoundError:
+              sec = None
+              for raw in text.splitlines():
+                  line = raw.split('#', 1)[0].strip()
+                  if not line:
+                      continue
+                  m = re.match(r'^\[companion\.([a-z0-9_]+)\]$', line)
+                  if m:
+                      sec = m.group(1)
+                      continue
+                  m = re.match(r'^commit\s*=\s*"([0-9a-fA-F]{40})"$', line)
+                  if sec and m:
+                      pins[sec] = m.group(1)
+          for key in ('unixnu', 'nativemetal', 'uefi'):
+              sha = pins.get(key, '')
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid or missing 40-hex commit for companion.{key}: {sha!r}')
+              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          PY
+          )"
+          resolve_ref() {
+            local repo="$1"
+            local override="$2"
+            local pinned="$3"
+            if [ -n "$override" ]; then
+              echo "$override"
+              return
+            fi
+            if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ] && \
+               git ls-remote --exit-code --heads "https://github.com/$repo.git" "$REF_NAME" >/dev/null 2>&1; then
+              echo "$REF_NAME"
+            else
+              echo "$pinned"
+            fi
+          }
+          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "" "$PIN_UNIXNU")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "" "$PIN_NATIVEMETAL")
+          UEFI_REF="$PIN_UEFI"
+          echo "Resolved companion refs (ref=${REF_TYPE}:${REF_NAME}):"
+          echo "  UniXNU:      $UNIXNU_REF"
+          echo "  NativeMetal: $NATIVEMETAL_REF"
+          echo "  uefi-sheng:  $UEFI_REF"
+          OS_DIR="macos-27.3-26C5035r"
+          CFG_DIR="sheng_macos"
+          {
+            echo "unixnu_ref=$UNIXNU_REF"
+            echo "nativemetal_ref=$NATIVEMETAL_REF"
+            echo "uefi_ref=$UEFI_REF"
+            echo "os_dir=$OS_DIR"
+            echo "cfg_dir=$CFG_DIR"
+            echo "work_dir=UniXNU/out/sheng/$OS_DIR/$CFG_DIR"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ steps.refs.outputs.uefi_ref }}
+          path: uefi-sheng
+          submodules: false
+
+      - name: select Xcode
+        run: |
+          echo "架构：$(uname -m)"
+          XCODE_DEV=""
+          for cand in /Applications/Xcode_26.6.app /Applications/Xcode_26.app /Applications/Xcode.app; do
+            if [ -d "$cand/Contents/Developer" ]; then XCODE_DEV="$cand/Contents/Developer"; break; fi
+          done
+          if [ -z "$XCODE_DEV" ]; then
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            [ -n "$LATEST_26" ] && XCODE_DEV="$LATEST_26/Contents/Developer"
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "已安装的 Xcode："; ls -d /Applications/Xcode*.app 2>/dev/null || true
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          VER=$(DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version | head -1 | awk '{print $2}')
+          echo "xcodebuild=$VER"
+          MAJOR=${VER%%.*}
+          if [ "${MAJOR:-0}" -lt 26 ]; then
+            echo "::error::Xcode $VER 太老（需要 26+），XNU 12377 会在 sched_clutch.c 报 os_atomic_rmw_loop 断言"
+            exit 1
+          fi
+
+      - name: tools
+        run: |
+          set -x
+          echo "== 磁盘 =="; df -h / || true
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_AUTO_UPDATE=1
+          # arm64 上 Homebrew 有官方 bottle：直接装，不源码编译。
+          # llvm bottle 落在 /opt/homebrew/opt/llvm，正好是
+          # build-native-metal-plugin.py 的 find_tool() 默认搜索路径之一。
+          brew install dtc mtools bison pkgconf unifdef zstd openssl@3 llvm ninja cmake glslang
+          BREW_PREFIX="$(brew --prefix)"
+          echo "$BREW_PREFIX/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "$BREW_PREFIX/bin" >> "$GITHUB_PATH"
+          # rust
+          export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"
+          curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          "$HOME/.cargo/bin/rustup" toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src || true
+          "$HOME/.cargo/bin/rustup" default "$RUST_CHANNEL" || true
+
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+            src="$BREW_PREFIX/opt/llvm/bin/$name"
+            if [ -x "$src" ]; then ln -sf "$src" "$TOOLCHAIN_DIR/$name"; fi
+          done
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "::error::missing tool: $t"; ok=0; }
+          done
+          [ -x "$TOOLCHAIN_DIR/llvm-objcopy" ] || { echo "::error::missing llvm-objcopy in uefi-toolchain"; ok=0; }
+          [ "$ok" = 1 ]
+
+      - name: platform seed
+        id: seed-key
+        env:
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          SEED="${SECRET_SEED:-00000001}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "unique_chip_id must be 8 hex digits, got '$SEED'" >&2
+            exit 1
+          fi
+          python3 - "$SEED" <<'PY'
+          import hashlib, os, sys
+          seed = sys.argv[1].lower()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('seed=' + seed + '\n')
+              out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+          PY
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-macos-16k-arm
+
+      - name: prepare installation inputs
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          CFG_DIR: ${{ steps.refs.outputs.cfg_dir }}
+        run: |
+          df -h / || true
+          ./unixnu defconfig "${CFG_DIR}_defconfig" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../device/scripts/prepare-macos-install.py
+          df -h / || true
+
+      - name: reclaim disk before root storage
+        run: |
+          echo "== before =="; df -h / || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Caches/* || true
+          rm -rf ~/Library/Developer/Xcode/DerivedData || true
+          echo "== after =="; df -h / || true
+
+      - name: package
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'."
+          fi
+          args=(
+            --os macos
+            --page-size 16k
+            --ram all
+            --gpu-backend native
+            --unixnu ../UniXNU
+            --uefi ../uefi-sheng
+            --init-data
+          )
+          set +e
+          scripts/package.sh "${args[@]}" 2>&1 | tee /tmp/pkg.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::package.sh exited with code $rc"
+            grep -inE "error|fatal|Traceback|CalledProcessError|No such file|not found|undefined|failed" /tmp/pkg.log \
+              | tail -n 10 | sed 's/^/::error::/' || true
+            echo "::error::tail: $(tail -n 6 /tmp/pkg.log | tr '\n' '|')"
+            exit "$rc"
+          fi
+
+      - name: package log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-log-macos-arm
+          retention-days: 3
+          overwrite: true
+          if-no-files-found: ignore
+          path: /tmp/pkg.log
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-macos-16k-arm
+
+      - name: installation seed backup
+        if: always() && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: installation-seed-macos-arm
+          retention-days: 1
+          overwrite: true
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+
+      - name: images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-macos-arm
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
+            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
+            ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
+            ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+
+      - name: Build root storage
+        working-directory: UniXNU
+        run: |
+          echo "== disk before userdata =="; df -h / || true
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+
+      - name: Stage root storage
+        run: |
+          mkdir -p artifacts
+          WORK_DIR="${{ steps.refs.outputs.work_dir }}"
+          cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
+          zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+
+      - name: root storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-storage-macos-arm
+          retention-days: 1
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          path: artifacts/
