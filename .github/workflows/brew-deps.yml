@@ -1,0 +1,145 @@
+name: brew-deps
+
+# Warm the Homebrew + rustup caches for the sheng macOS build WITHOUT running the
+# compile. The real build (build-sheng-macos.yml) spends ~3h in its "tools" step
+# on a cold Intel runner; once this workflow has saved a cache, that step drops
+# to a few minutes and the 360-minute budget is left for package/root storage.
+#
+# Runs in its own concurrency group so it never cancels an in-flight package run.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/brew-deps.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: brew-deps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deps:
+    runs-on: macos-15-intel
+    timeout-minutes: 350
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+      HOMEBREW_DEVELOPER: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: show runner
+        run: |
+          sw_vers
+          uname -m
+          brew --prefix
+          df -h /
+
+      - name: restore homebrew cache
+        id: hbcache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /usr/local/Cellar
+            /usr/local/opt
+            /usr/local/bin
+            /usr/local/sbin
+            /usr/local/share
+            /usr/local/lib
+            /usr/local/include
+            /usr/local/etc
+            /usr/local/var/homebrew
+            ~/Library/Caches/Homebrew
+            ~/.rustup
+            ~/.cargo
+          key: brew-deps-intel-v1-${{ hashFiles('.github/workflows/brew-deps.yml') }}
+          restore-keys: |
+            brew-deps-intel-v1-
+
+      - name: tools
+        run: |
+          set -x
+          BREW_START=$(date +%s)
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          BREW_END=$(date +%s)
+          echo "brew install took $((BREW_END-BREW_START))s"
+
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          echo "LLVM_PREFIX=$LLVM_PREFIX"
+          echo "LLD_PREFIX=$LLD_PREFIX"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          echo "RUST_CHANNEL=$RUST_CHANNEL"
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Same fail-fast gate as the real build, minus the pieces that only
+          # exist after the toolchain directory is assembled.
+          ok=1
+          for t in dtc fdtget fdtput mformat mcopy ipsw unifdef zstd ninja cmake bison; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$LLVM_PREFIX/bin/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ -x "$LLD_PREFIX/bin/lld-link" ] || { echo "missing lld-link"; ok=0; }
+          [ "$ok" = 1 ]
+
+      - name: trim caches
+        if: always()
+        run: |
+          rm -rf ~/Library/Caches/Homebrew/downloads/* 2>/dev/null || true
+          du -sh /usr/local/Cellar 2>/dev/null || true
+          du -sh ~/.rustup 2>/dev/null || true
+
+      - name: save homebrew cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /usr/local/Cellar
+            /usr/local/opt
+            /usr/local/bin
+            /usr/local/sbin
+            /usr/local/share
+            /usr/local/lib
+            /usr/local/include
+            /usr/local/etc
+            /usr/local/var/homebrew
+            ~/Library/Caches/Homebrew
+            ~/.rustup
+            ~/.cargo
+          key: brew-deps-intel-v1-${{ hashFiles('.github/workflows/brew-deps.yml') }}
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### brew-deps result"
+            echo ""
+            echo "restored-from-cache: ${{ steps.hbcache.outputs.cache-hit }}"
+            echo ""
+            echo '```'
+            brew list --versions 2>/dev/null | head -60 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
