@@ -2,6 +2,7 @@ name: package-arm
 
 # retry 2 (after GitHub Actions queue outage cancelled run 1)
 # retry 3 (macos-26 arm64 runner shortage: matrix macos-26 + macos-15, overwrite-artifacts)
+# retry 5 (parallel lottery while Intel v6 builds minimal LLVM; arm64 has brew bottles)
 # retry 4 (arm64 pool saturated; lead with Intel macos-26-intel / macos-15-intel pools)
 # scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
 # and uefi-sheng checkouts beside it. Companion commits are pinned in
