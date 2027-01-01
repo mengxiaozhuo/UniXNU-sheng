@@ -1,0 +1,669 @@
+name: package-v17
+# v12 = v11 + 修复 XNU 链接阶段 "ld.lld not found on PATH"
+#   v11 在 macos-26-intel 上: Xcode 门槛已过、prepare installation 14m44s 成功、
+#   内核编译跑到 54 分钟才失败 —— 死在 clang++ 链接 mach.development，
+#   annotations 明确: "unixnu.util.Error: ld.lld not found on PATH"。
+#   原因: v11 只把 llvm-objcopy 等三件套软链到 OBJTOOLS/PATH，漏了 lld。
+#   修法: 把自建 LLVM 的 ld.lld / ld64.lld / lld 一并软链进 OBJTOOLS 和
+#   /usr/local/opt/llvm/bin，并加入 fail-fast 检查。
+# retry 2 (after GitHub Actions queue outage cancelled run 1)
+# retry 3 (macos-26 arm64 runner shortage: matrix macos-26 + macos-15, overwrite-artifacts)
+# retry 4 (arm64 pool saturated; lead with Intel macos-26-intel / macos-15-intel pools)
+# retrigger 5 (attempt-1 killed by runner preemption 85s into `package`, then the
+#   re-run of the same attempt sat queued 36+ min -> fresh push to reset scheduling)
+# scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
+# and uefi-sheng checkouts beside it. Companion commits are pinned in
+# configs/companion-pins.toml so every release tag and main build reproduces its
+# exact source revisions zero-config on forks: uses public default platform seed
+# 00000001 (fresh Data init uses aks-data-identity=2; normal boots default to
+# aks-data-identity=1) and default account unixnu/password when secrets are unset.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build-sheng-macos-v16.yml'
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["macos", "27", "26", "17"]
+        default: "macos"
+      page_size:
+        description: "CPU page size (16k/4k hybrid default for macos/27; 4k optional or required for 26/17)"
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      ram:
+        description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
+        type: choice
+        options: ["all", "8gb", "12gb", "16gb"]
+        default: "all"
+      unixnu_ref:
+        description: "UniXNU core ref (empty: pinned configs/companion-pins.toml commit on tags/main, or matching branch on feature branches)"
+        type: string
+        default: ""
+      nativemetal_ref:
+        description: "NativeMetal ref (empty: pinned configs/companion-pins.toml commit on tags/main, or matching branch on feature branches)"
+        type: string
+        default: ""
+      init_data:
+        description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
+        type: boolean
+        default: true
+      data_size_gib:
+        description: "Optional Data partition size in GiB (empty: board.toml default)"
+        type: string
+        default: ""
+      unique_chip_id:
+        description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
+        type: string
+        default: ""
+      data_seed_url:
+        description: "Optional original data.dbr URL for an existing installation; otherwise use the saved cache"
+        type: string
+        default: ""
+      data_seed_sha256:
+        description: "Required SHA-256 when data_seed_url is supplied"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-v17-${{ github.ref }}-macos-16k
+  cancel-in-progress: true
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: resolve refs and build paths
+        id: refs
+        env:
+          INPUT_UNIXNU_REF: ''
+          INPUT_NATIVEMETAL_REF: ''
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          OS_INPUT: macos
+          PAGE_INPUT: 16k
+        run: |
+          eval "$(python3 - device/configs/companion-pins.toml <<'PY'
+          import re, shlex, sys
+          from pathlib import Path
+
+          text = Path(sys.argv[1]).read_text(encoding='utf-8')
+          pins = {}
+          try:
+              import tomllib
+              data = tomllib.loads(text)
+              for key in ('unixnu', 'nativemetal', 'uefi'):
+                  pins[key] = data['companion'][key]['commit']
+          except ModuleNotFoundError:
+              sec = None
+              for raw in text.splitlines():
+                  line = raw.split('#', 1)[0].strip()
+                  if not line:
+                      continue
+                  m = re.match(r'^\[companion\.([a-z0-9_]+)\]$', line)
+                  if m:
+                      sec = m.group(1)
+                      continue
+                  m = re.match(r'^commit\s*=\s*"([0-9a-fA-F]{40})"$', line)
+                  if sec and m:
+                      pins[sec] = m.group(1)
+          for key in ('unixnu', 'nativemetal', 'uefi'):
+              sha = pins.get(key, '')
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid or missing 40-hex commit for companion.{key}: {sha!r}')
+              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          PY
+          )"
+          resolve_ref() {
+            local repo="$1"
+            local override="$2"
+            local pinned="$3"
+            if [ -n "$override" ]; then
+              echo "$override"
+              return
+            fi
+            if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ] && \
+               git ls-remote --exit-code --heads "https://github.com/$repo.git" "$REF_NAME" >/dev/null 2>&1; then
+              echo "$REF_NAME"
+            else
+              echo "$pinned"
+            fi
+          }
+          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF" "$PIN_UNIXNU")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "$INPUT_NATIVEMETAL_REF" "$PIN_NATIVEMETAL")
+          UEFI_REF="$PIN_UEFI"
+          echo "Resolved companion refs (ref=${REF_TYPE}:${REF_NAME}):"
+          echo "  UniXNU:      $UNIXNU_REF"
+          echo "  NativeMetal: $NATIVEMETAL_REF"
+          echo "  uefi-sheng:  $UEFI_REF"
+          EFFECTIVE_PAGE="$PAGE_INPUT"
+          case "$OS_INPUT" in
+            macos)
+              OS_DIR="macos-27.3-26C5035r"
+              CFG_DIR=$([ "$EFFECTIVE_PAGE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
+              USES_SEED="true"
+              ;;
+            27)
+              OS_DIR="ipados-27.0.1-24A446"
+              CFG_DIR=$([ "$EFFECTIVE_PAGE" = "4k" ] && echo "sheng_ipados27_4k" || echo "sheng_ipados27")
+              USES_SEED="true"
+              ;;
+            26)
+              OS_DIR="ipados-26.2-23F84"
+              CFG_DIR="sheng_ipados26"
+              EFFECTIVE_PAGE="4k"
+              USES_SEED="false"
+              ;;
+            17)
+              OS_DIR="ipados-17.0-21A5248v"
+              CFG_DIR="sheng"
+              EFFECTIVE_PAGE="4k"
+              USES_SEED="false"
+              ;;
+          esac
+          {
+            echo "unixnu_ref=$UNIXNU_REF"
+            echo "nativemetal_ref=$NATIVEMETAL_REF"
+            echo "uefi_ref=$UEFI_REF"
+            echo "os_dir=$OS_DIR"
+            echo "cfg_dir=$CFG_DIR"
+            echo "effective_page=$EFFECTIVE_PAGE"
+            echo "uses_seed=$USES_SEED"
+            echo "work_dir=UniXNU/out/sheng/$OS_DIR/$CFG_DIR"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ steps.refs.outputs.uefi_ref }}
+          path: uefi-sheng
+          submodules: false
+      - name: bump ShengUfs to the dual-boot root lookup
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          NEW = "c8757dfcada9a04e6652a6fc224d123e6ab43983"
+          p = pathlib.Path("UniXNU/components.toml")
+          text = p.read_text(encoding="utf-8")
+          start = text.find('id = "ShengUfs"')
+          if start < 0:
+              raise SystemExit("ShengUfs component not found")
+          end = text.find("[[component]]", start)
+          if end < 0:
+              end = len(text)
+          block, count = re.subn(r'revision\s*=\s*"[0-9a-f]{40}"', 'revision = "' + NEW + '"', text[start:end])
+          if count != 1:
+              raise SystemExit("unexpected ShengUfs revision count: %d" % count)
+          p.write_text(text[:start] + block + text[end:], encoding="utf-8")
+          print("ShengUfs pinned to", NEW)
+          PY
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "已安装的 Xcode："; ls -d /Applications/Xcode*.app 2>/dev/null || true
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          VER=$(DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version | head -1 | awk '{print $2}')
+          SDK=$(DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version)
+          echo "xcodebuild=$VER iphoneos_sdk=$SDK"
+          MAJOR=${VER%%.*}
+          # XNU 12377 (macOS 27) 需要 Xcode 26 一档的 clang；老 Xcode 会在
+          # osfmk/kern/sched_clutch.c 报 "Expecting CAS implementation of os_atomic_rmw_loop()"
+          if [ "${MAJOR:-0}" -lt 26 ]; then
+            echo "::error::Xcode $VER 太老（需要 26+），在 macos-15-intel 上继续只会白跑 35 分钟编译"
+            exit 1
+          fi
+
+      - name: restore homebrew cache
+        id: hbcache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /usr/local/Cellar
+            /usr/local/opt
+            /usr/local/bin
+            /usr/local/sbin
+            /usr/local/share
+            /usr/local/lib
+            /usr/local/include
+            /usr/local/etc
+            /usr/local/var/homebrew
+            ~/Library/Caches/Homebrew
+            ~/.rustup
+            ~/.cargo
+          key: brew-deps-intel-v1-${{ hashFiles('.github/workflows/brew-deps.yml') }}
+          restore-keys: |
+            brew-deps-intel-v1-
+
+      - name: restore llvm install cache
+        id: llvmcache
+        uses: actions/cache/restore@v4
+        with:
+          path: llvm-install
+          key: llvm-min-23.1.7-v13-x86_64
+          restore-keys: |
+            llvm-min-23.1.7-v13-
+            llvm-min-23.1.7-v12-
+            llvm-min-23.1.7-v11-
+            llvm-min-23.1.7-v6-
+
+      - name: build minimal llvm
+
+        if: hashFiles('llvm-install/bin/clang') == ''
+        run: |
+          set -x
+          LLVM_VER=23.1.7
+          curl -fL --retry 3 --retry-delay 5 -o llvm-src.tar.xz \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/llvm-project-${LLVM_VER}.src.tar.xz"
+          mkdir -p llvm-src
+          tar -xJf llvm-src.tar.xz -C llvm-src --strip-components=1
+          rm -f llvm-src.tar.xz
+          cmake -G Ninja -S llvm-src/llvm -B llvm-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" \
+            -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_BUILD_TOOLS=ON \
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
+            -DCLANG_ENABLE_ARCMT=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF
+          cmake --build llvm-build -j "$(sysctl -n hw.ncpu)"
+          cmake --install llvm-build --prefix "$(pwd)/llvm-install"
+          ls llvm-install/bin | head -50
+
+      - name: save llvm install cache
+        if: always() && hashFiles('llvm-install/bin/clang') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: llvm-install
+          key: llvm-min-23.1.7-v13-x86_64
+
+      - name: tools
+        run: |
+          # Homebrew ships NO x86_64 macOS bottles anymore (only arm64_* and
+          # x86_64_linux), so on an Intel runner every formula compiles from
+          # source. v7 therefore installs the heavy tools as PREBUILT release
+          # binaries and lets brew build only the small ones, with dependency
+          # upgrades disabled so it never re-compiles python/cmake/etc.
+          set -x
+          OPT="$(pwd)/opt-tools"
+          mkdir -p "$OPT/bin"
+          curl -fL --retry 3 --retry-delay 3 -o /tmp/ninja.zip \
+            https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip
+          rm -rf /tmp/ninja-unz && mkdir -p /tmp/ninja-unz
+          unzip -o -q /tmp/ninja.zip -d /tmp/ninja-unz
+          cp /tmp/ninja-unz/ninja "$OPT/bin/ninja"
+          curl -fL --retry 3 --retry-delay 3 -o /tmp/ipsw.tar.gz \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C "$OPT/bin"
+          export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"
+          curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable --no-modify-path
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_AUTO_UPDATE=1
+          # glslang is what drags in spirv-tools -> cmake (source build, ~40 min
+          # on 4 cores). Take Khronos' prebuilt universal binary instead.
+          curl -fL --retry 3 --retry-delay 3 -o /tmp/glslang.tar.gz \
+            https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz
+          mkdir -p "$OPT/glslang"
+          tar -xzf /tmp/glslang.tar.gz -C "$OPT/glslang"
+          for f in "$OPT"/glslang/*/bin/*; do [ -x "$f" ] && ln -sf "$f" "$OPT/bin/$(basename "$f")"; done
+          for f in "$OPT"/glslang/bin/*; do [ -x "$f" ] && ln -sf "$f" "$OPT/bin/$(basename "$f")"; done
+          brew install dtc mtools bison pkgconf unifdef zstd openssl@3
+          LLVM_PREFIX="$(pwd)/llvm-install"
+          LLD_PREFIX="$(pwd)/llvm-install"
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$OPT/bin"
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          export PATH="$OPT/bin:$HOME/.cargo/bin:$PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          # v13 修复（根治"每次少一个工具"）：
+          #   v11 漏 llvm-objcopy -> 报错
+          #   v12 补了 objcopy + ld.lld，内核终于编译链接成功
+          #       （kernel.macho sha256 144e2ad7…，prelink 通过，UniXNU 打包完成）
+          #       但 payload 阶段 patch-xnu-entry-probe.py 又缺 llvm-size。
+          # 所以不再逐个点名：把自建 LLVM bin 里所有 llvm-* 工具和链接器
+          # 一次性软链进 PATH，同时镜像到 /usr/local/opt/llvm/bin。
+          # 注意排除 clang/clang++ 本身：XNU 必须用 Xcode 的 clang 编译，
+          # 不能让自建 clang 抢先出现在 find_tool 的搜索路径里。
+          LINKTOOLS="$(pwd)/llvm-linktools"
+          OBJTOOLS="$LINKTOOLS"
+          mkdir -p "$LINKTOOLS" /usr/local/opt/llvm/bin
+          linked=0
+          for path in "$LLVM_PREFIX"/bin/*; do
+            name="$(basename "$path")"
+            case "$name" in
+              llvm-*|lld|ld.lld|ld64.lld|ld.gold|lld-link) ;;
+              *) continue ;;
+            esac
+            ln -sf "$path" "$LINKTOOLS/$name"
+            sudo ln -sf "$path" "/usr/local/opt/llvm/bin/$name"
+            linked=$((linked + 1))
+          done
+          echo "linked $linked LLVM tool(s) into $LINKTOOLS and /usr/local/opt/llvm/bin"
+          echo "$LINKTOOLS" >> "$GITHUB_PATH"
+          export PATH="$LINKTOOLS:$PATH"
+          for t in llvm-objcopy llvm-size llvm-nm llvm-objdump ld.lld lld; do
+            echo "$t => $(command -v "$t" || echo MISSING)"
+          done
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Fail fast, naming the tool, before building.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          for t in ld.lld llvm-size llvm-objcopy llvm-nm llvm-objdump; do
+            command -v "$t" >/dev/null || { echo "::error::$t 不在 PATH 上（XNU 链接/payload 阶段会失败）"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: platform seed
+        id: seed-key
+        env:
+          INPUT_SEED: ''
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          INPUT_DATA_GIB: ''
+        run: |
+          SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_DATA_GIB" ] && ! [[ "$INPUT_DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then
+            echo "data_size_gib must be a positive integer GiB, got '$INPUT_DATA_GIB'" >&2
+            exit 1
+          fi
+          if [ -z "$INPUT_SEED" ] && [ -z "$SECRET_SEED" ]; then
+            echo "::notice::Using public default platform seed 00000001 (fresh Data init uses aks-data-identity=2; normal boots default to aks-data-identity=1)."
+          fi
+          python3 - "$SEED" <<'PY'
+          import hashlib, os, sys
+          seed = sys.argv[1].lower()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('seed=' + seed + '\n')
+              out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+          PY
+
+      - uses: actions/cache@v4
+        if: false
+        with:
+          path: UniXNU/.cache/apple-auth-deps
+          key: apple-auth-deps-v0.1.3-mbedtls-3.6.2-${{ hashFiles('UniXNU/scripts/apple-auth-compat/anisetted/apple-auth-store-v1-md.patch') }}-macos
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        if: steps.refs.outputs.uses_seed == 'true'
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-macos-${{ steps.refs.outputs.effective_page }}
+
+      - name: prepare preserved Data seed
+        if: steps.refs.outputs.uses_seed == 'true'
+        env:
+          INIT_DATA: true
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, urllib.request
+          inputs = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text()).get('inputs', {})
+          path = pathlib.Path(os.environ['WORK_DIR']) / 'runtime/data.dbr'
+          url = (inputs.get('data_seed_url') or '').strip()
+          digest = (inputs.get('data_seed_sha256') or '').strip().lower()
+          if url:
+              print('::add-mask::' + url)
+              if not url.startswith('https://') or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+                  raise SystemExit('A seed URL requires HTTPS and its SHA-256')
+              with urllib.request.urlopen(url, timeout=120) as source:
+                  data = source.read(64 * 1024 * 1024 + 1)
+              if len(data) > 64 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+                  raise SystemExit('Seed size or SHA-256 mismatch')
+              if path.exists() and path.read_bytes() != data:
+                  raise SystemExit('Saved seed differs; preserve and inspect it instead of replacing this installation')
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(data)
+          if not path.is_file() and os.environ['INIT_DATA'] != 'true':
+              raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
+          PY
+
+      - name: prepare installation inputs
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          CFG_DIR: ${{ steps.refs.outputs.cfg_dir }}
+        run: |
+          df -h / || true
+          ./unixnu defconfig "${CFG_DIR}_defconfig" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          curl -fsSL -o /tmp/shengufs-rootlayout.h "https://raw.githubusercontent.com/UniXNU/ShengUfs/c8757dfcada9a04e6652a6fc224d123e6ab43983/RootLayout.h"
+          ufs_tree=$(find . .. -maxdepth 5 -type d -name ShengUfs 2>/dev/null | head -1)
+          echo "ShengUfs tree: ${ufs_tree:-none}"
+          if [ -n "$ufs_tree" ]; then
+            cp -f /tmp/shengufs-rootlayout.h "$ufs_tree/RootLayout.h"
+            grep -q "no unixnu or userdata partition" "$ufs_tree/RootLayout.h" && echo "dual-boot root lookup present" || { echo "::error::RootLayout.h patch failed"; exit 1; }
+          echo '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' | tr -d '\n' | base64 -D | gunzip > /tmp/shengufs-recovery.patch
+          ( cd "$ufs_tree" && git apply -p1 -v /tmp/shengufs-recovery.patch ) || { echo "::error::ShengUfs recovery patch did not apply"; exit 1; }
+          grep -q "kUfsRecoveryAttempts" "$ufs_tree/RootCommands.h" && echo "transport recovery present" || { echo "::error::RootCommands.h patch missing"; exit 1; }
+          grep -q "native_ufs_stall_report" "$ufs_tree/NativeUfs.cpp" && echo "stall report present" || { echo "::error::NativeUfs.cpp patch missing"; exit 1; }
+          else
+            echo "::warning::ShengUfs tree not located; relying on components.toml pin"
+          fi
+          ram_tree=$(find . .. -maxdepth 5 -type d -name RamBlock 2>/dev/null | head -1)
+          echo "RamBlock tree: ${ram_tree:-none}"
+          echo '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' | tr -d '\n' | base64 -D | gunzip > /tmp/ramblock-attach.patch
+          if [ -n "$ram_tree" ]; then
+            ( cd "$ram_tree" && git apply -p1 -v /tmp/ramblock-attach.patch ) || { echo "::error::RamBlock attach patch did not apply"; exit 1; }
+            grep -q "store attach refused" "$ram_tree/NativeRamBlock.cpp" && echo "attach diagnostic present" || { echo "::error::NativeRamBlock.cpp diagnostic missing"; exit 1; }
+            grep -q "kAttachRetries" "$ram_tree/NativeRamBlock.cpp" && echo "attach retry present" || { echo "::error::NativeRamBlock.cpp retry missing"; exit 1; }
+          else
+            echo "::error::RamBlock tree not located; the attach patch is required"; exit 1
+          fi          python3 ../device/scripts/prepare-macos-install.py
+          df -h / || true
+
+      - name: reclaim disk before root storage
+        run: |
+          echo "== before =="; df -h / || true
+          rm -rf llvm-src llvm-build || true
+          sudo rm -rf /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/Library/CoreSimulator/* || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Caches/* || true
+          rm -rf ~/Library/Developer/Xcode/DerivedData || true
+          echo "== after =="; df -h / || true
+
+      - name: package
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ''
+          GITHUB_TOKEN: ${{ github.token }}
+          INIT_DATA: true
+          OS_PROFILE: macos
+          PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
+          RAM_TARGET: all
+          USES_SEED: ${{ steps.refs.outputs.uses_seed }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
+          fi
+          args=(
+            --os "$OS_PROFILE"
+            --page-size "$PAGE_SIZE"
+            --ram "$RAM_TARGET"
+            --gpu-backend native
+            --unixnu ../UniXNU
+            --uefi ../uefi-sheng
+          )
+          if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
+            args+=(--init-data)
+          fi
+          # v10: keep the full package log and surface its key lines as
+          # annotations, so a failure can be diagnosed without the web UI.
+          set +e
+          scripts/package.sh "${args[@]}" 2>&1 | tee /tmp/pkg.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::package.sh exited with code $rc"
+            grep -inE "error|fatal|Traceback|CalledProcessError|No such file|not found|undefined|failed" /tmp/pkg.log \
+              | tail -n 10 | sed 's/^/::error::/' || true
+            echo "::error::tail: $(tail -n 6 /tmp/pkg.log | tr '\n' '|')"
+            exit "$rc"
+          fi
+
+      - name: package log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-log-macos-${{ steps.refs.outputs.effective_page }}
+          retention-days: 3
+          overwrite: true
+          if-no-files-found: ignore
+          path: /tmp/pkg.log
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-macos-${{ steps.refs.outputs.effective_page }}
+
+      - name: installation seed backup
+        if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: installation-seed-macos-${{ steps.refs.outputs.effective_page }}
+          retention-days: 1
+          overwrite: true
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+
+      - name: images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-macos-${{ steps.refs.outputs.effective_page }}
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
+            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
+            ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
+            ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+      - name: Build root storage
+        working-directory: UniXNU
+        run: |
+          echo "== disk before userdata =="; df -h / || true
+          ls -l ../device/.cache/firmware 2>/dev/null | head -5 || true
+          if [ ! -f out/sheng/macos-27.3-26C5035r/${{ steps.refs.outputs.cfg_dir }}/runtime/data.dbr ] && [ ! -f "$HOME"/nothing ]; then
+            echo "::warning::runtime/data.dbr 不存在，build userdata 可能缺 seed"
+          fi
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+
+      - name: Stage root storage
+        run: |
+          mkdir -p artifacts
+          WORK_DIR="${{ steps.refs.outputs.work_dir }}"
+          cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
+          zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+
+      - name: root storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-storage-macos-16k
+          retention-days: 1
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          path: artifacts/
+
