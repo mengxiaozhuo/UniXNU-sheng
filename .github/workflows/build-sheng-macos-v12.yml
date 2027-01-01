@@ -9,6 +9,8 @@ name: package-v12
 # retry 2 (after GitHub Actions queue outage cancelled run 1)
 # retry 3 (macos-26 arm64 runner shortage: matrix macos-26 + macos-15, overwrite-artifacts)
 # retry 4 (arm64 pool saturated; lead with Intel macos-26-intel / macos-15-intel pools)
+# retrigger 5 (attempt-1 killed by runner preemption 85s into `package`, then the
+#   re-run of the same attempt sat queued 36+ min -> fresh push to reset scheduling)
 # scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
 # and uefi-sheng checkouts beside it. Companion commits are pinned in
 # configs/companion-pins.toml so every release tag and main build reproduces its
