@@ -41,6 +41,7 @@ static uint64_t psci(uint64_t fid, uint64_t a1) {
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static int platform_off_available, platform_reset_available;
+static void boot_reset_clear_bootloader(void);
 static int platform_power_invoke(uint32_t fid) {
   const int64_t status = (int64_t)psci(fid, 0);
   // A completed PSCI transition never returns to this kernel.
@@ -50,6 +51,10 @@ static int platform_power_invoke(uint32_t fid) {
 static int platform_halt_restart(unsigned type) {
   IOLog("[power] platform request %u off=%d reset=%d\n", type,
         platform_off_available, platform_reset_available);
+  // A clean restart or shutdown must not leave "bootloader" in the reboot-reason cell, otherwise every later boot lands in fastboot.
+  if (type == kPERestartCPU || type == kPEHaltCPU) {
+    boot_reset_clear_bootloader();
+  }
   return boot_power_dispatch(type, platform_off_available, platform_reset_available,
                              platform_power_invoke);
 }
@@ -128,6 +133,19 @@ int boot_reset_probe(char *text, unsigned cap) {
   return writable ? 0 : 1;
 }
 
+// Persistent single-page SPMI write channel for a lock-free reboot-reason clear on clean restart/shutdown. open_maps() maps the channel with
+// ml_io_map_unmappable, so it can stay mapped; boot_reset_clear_bootloader() must not allocate or take locks while the kernel is stopping.
+static volatile uint32_t *saved_sdam_chn;
+static uint8_t saved_normal_cell;
+
+// Restores the reboot-reason cell to its pre-run value (the "bootloader" marker cleared), without restarting.
+static void boot_reset_clear_bootloader(void) {
+  if (!saved_sdam_chn) return;
+  saved_sdam_chn[BR_WDATA0 / 4] = saved_normal_cell;
+  saved_sdam_chn[BR_CMD / 4] = br_cmd(BR_OP_EXT_WRITEL, BR_REBOOT_CELL, 0);
+  (void)br_wait(saved_sdam_chn);
+}
+
 // Writes "bootloader" into the reboot-reason cell and verifies it, without restarting. Done once early in an unattended run, it sends every
 // later restart to fastboot: the timed one below, a watchdog bite, or a long press of the power key.
 int boot_reset_mark_bootloader(char *text, unsigned cap) {
@@ -137,6 +155,11 @@ int boot_reset_mark_bootloader(char *text, unsigned cap) {
   if (rc) {snprintf(text, cap, "mark refused: open=%d find=%d", rc, m.find); unmap_all(&m); return rc;}
   if (m.f.owner != m.a.ee) {snprintf(text, cap, "mark refused: apid %d is owned by EE %d", m.f.apid, m.f.owner); unmap_all(&m); return 5;}
   rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
+  if (!rc && !saved_sdam_chn) {
+    saved_normal_cell = (uint8_t)(before & ~BR_REBOOT_MASK);
+    saved_sdam_chn = (volatile uint32_t *)ml_io_map(
+        (vm_offset_t)(SpmiChnls + (uint64_t)BR_CHNL_APID_STRIDE * (uint64_t)m.f.apid), 0x1000);
+  }
   snprintf(text, cap, "mark: cell %02x -> %02x rc=%d", before, after, rc);
   unmap_all(&m);
   return rc ? 10 + rc : 0;
