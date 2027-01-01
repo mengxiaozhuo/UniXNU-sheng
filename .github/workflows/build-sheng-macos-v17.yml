@@ -535,7 +535,8 @@ jobs:
             grep -q "kAttachRetries" "$ram_tree/NativeRamBlock.cpp" && echo "attach retry present" || { echo "::error::NativeRamBlock.cpp retry missing"; exit 1; }
           else
             echo "::error::RamBlock tree not located; the attach patch is required"; exit 1
-          fi          python3 ../device/scripts/prepare-macos-install.py
+          fi
+          python3 ../device/scripts/prepare-macos-install.py
           df -h / || true
 
       - name: reclaim disk before root storage
