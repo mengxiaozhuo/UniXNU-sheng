@@ -22,7 +22,7 @@ on:
   push:
     branches: [ main ]
     paths:
-      - '.github/workflows/build-sheng-macos-v13.yml'
+      - '.github/workflows/build-sheng-macos-v14.yml'
   workflow_dispatch:
     inputs:
       os:
@@ -630,7 +630,7 @@ jobs:
           mkdir -p parts
           split -b 1900m -d -a 2 artifacts/userdata-root.img.zst parts/userdata-root.img.zst.part
           ls -l parts
-          sha256sum parts/userdata-root.img.zst.part* > parts/SHA256SUMS.txt
+          shasum -a 256 parts/userdata-root.img.zst.part* > parts/SHA256SUMS.txt
           cat parts/SHA256SUMS.txt
 
       - name: Publish root storage release
