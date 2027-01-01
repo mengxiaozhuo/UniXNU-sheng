@@ -552,7 +552,10 @@ jobs:
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
-          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          # v18: the repo secret UNIXNU_LAB_PASSWORD holds an unknown value that made
+          # sudo / Change Password unusable on-device. Hardcode a known throwaway password.
+          # (Change it on the device after first login; nothing else reads the secret.)
+          UNIXNU_LAB_PASSWORD: sheng9527
           UNIXNU_DATA_GIB: ''
           GITHUB_TOKEN: ${{ github.token }}
           INIT_DATA: true
