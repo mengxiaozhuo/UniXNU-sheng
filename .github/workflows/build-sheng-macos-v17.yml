@@ -437,7 +437,9 @@ jobs:
       - name: platform seed
         id: seed-key
         env:
-          INPUT_SEED: ''
+          # v19: wire the workflow_dispatch input (was hardcoded '', so a manual
+          # unique_chip_id=00000002 never reached the cache key).
+          INPUT_SEED: ${{ github.event.inputs.unique_chip_id }}
           SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           INPUT_DATA_GIB: ''
         run: |
@@ -509,6 +511,10 @@ jobs:
         env:
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
           CFG_DIR: ${{ steps.refs.outputs.cfg_dir }}
+          # v19: seed creation happens in prepare-macos-install.py HERE, before
+          # the package step; without this env a cache miss fails with
+          # "Set UNIXNU_LAB_PASSWORD". Must match the package-step value.
+          UNIXNU_LAB_PASSWORD: sheng9527
         run: |
           df -h / || true
           ./unixnu defconfig "${CFG_DIR}_defconfig" -D ../device --os macos-27
